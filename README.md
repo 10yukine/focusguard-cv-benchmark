@@ -4,11 +4,12 @@
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?logo=pytorch&logoColor=white)
 ![Ultralytics](https://img.shields.io/badge/Ultralytics-YOLOv8-111F68)
 ![OpenCV](https://img.shields.io/badge/OpenCV-4.9%2B-5C3EE8?logo=opencv&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-156789)](LICENSE)
 
-A webcam attention monitor that raises an alert when it sees a phone, built to compare three object
-detection architectures on the same task. Press one key to swap between YOLOv8n, SSD300-VGG16 and
-Faster R-CNN ResNet50-FPN v2 and see how each trades speed for accuracy. A headless benchmark mode
-times all three on identical frames.
+A computer engineering lab built around one question: how fast do three object detectors process
+the same frames? FocusGuard compares YOLOv8n, SSD300-VGG16, and Faster R-CNN in a live phone-alert
+demo and a repeatable, headless benchmark. The demo detects visible phones, not whether someone
+is paying attention.
 
 ## The three architectures
 
@@ -113,9 +114,15 @@ Sample run on CPU only, 10 frames of a 640×864 street scene:
 | SSD300-VGG16 | 860.9 | 1.2 | 4.0 |
 | Faster R-CNN R50-FPN v2 | 6019.3 | 0.2 | 5.9 |
 
-The ordering matches the architectures: the anchor-free single-stage model is fastest, the
-two-stage model is slowest and finds the most objects. Absolute numbers depend heavily on hardware,
-and a GPU narrows the gap considerably, so run `--benchmark` on your own machine.
+On this CPU sample, YOLOv8n had the lowest latency. Faster R-CNN reported more detections, but that
+does not establish higher accuracy on this clip: there are no ground-truth labels. The COCO scores
+above are published model benchmarks, not scores from this run.
+
+**To reproduce the comparison:** use the same saved video and record the hardware, frame size,
+device, and sample count. For a follow-up accuracy comparison, use a labelled clip and report
+precision and recall alongside latency and FPS.
+
+**Related:** [Computer Vision Lab](https://github.com/10yukine/computer-vision-lab) covers image segmentation and hand landmark geometry. FocusGuard stays separate because its detector models and benchmarking setup are different.
 
 ## Acknowledgements
 
