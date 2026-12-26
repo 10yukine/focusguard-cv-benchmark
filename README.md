@@ -18,25 +18,21 @@ is paying attention.
 | Stages | One | One | Two |
 | Box prediction | Anchor-free | Anchor-based (default boxes) | Anchor-based RPN, then per-region refinement |
 | Backbone | CSP-style with C2f blocks | VGG16 | ResNet50 + Feature Pyramid Network |
-| Input size | 640 px, letterboxed | Fixed 300×300 | Shorter side resized to 800 px |
+| Input transform | Resize and letterbox | Fixed-size resize | Aspect-preserving resize and padding |
 | Parameters | 3.2 M | 35.6 M | 43.7 M |
-| COCO box mAP (published) | 37.3 | 25.1 | 46.7 |
 
 **YOLOv8n: one stage, anchor-free.** A single pass predicts, for each cell of three feature maps,
 the distances from that cell to the four box edges plus class scores. There are no predefined box
-shapes to match against, and the classification and box-regression heads are decoupled. It is the
-smallest and fastest of the three by a wide margin.
+shapes to match against, and the classification and box-regression heads are decoupled.
 
 **SSD300: one stage, anchor-based.** Also a single pass, but each location on six feature maps of
 decreasing resolution carries a fixed set of default boxes with different aspect ratios, 8,732 in
-total. The network predicts class scores and offsets for every one. The fixed 300×300 input and the
-shallow early feature maps make it weak on small objects, and a phone in a webcam frame is often a
-small object.
+total. The network predicts class scores and offsets for every one.
 
 **Faster R-CNN: two stages.** A Region Proposal Network first scans FPN feature maps with anchors
 and proposes about a thousand regions likely to contain something. Each proposal is then cropped
 from the feature map with RoIAlign and passed to a second head that classifies it and refines the
-box. The second look gives the best accuracy and the highest cost.
+box.
 
 ## Architecture of this project
 
@@ -100,27 +96,43 @@ python focusguard.py --benchmark 50
 python focusguard.py --benchmark 50 --source recording.mp4
 ```
 
-Captures 50 frames, runs all three models on the same frames after a warm-up pass, and prints a
-Markdown table of mean latency, FPS and detections per frame. Use a video file as the source for
-repeatable numbers.
+The benchmark captures up to N frames once. Each model gets 10 untimed warm-ups (more only if
+needed to cover every source resolution), then three measured passes over the same frames in the
+same order. The starting model rotates: YOLO → SSD → R-CNN, SSD → R-CNN → YOLO, R-CNN → YOLO → SSD.
 
-## Results
+Read the table as **end-to-end detector time per frame**: from a decoded BGR frame through
+preprocessing, device transfers, inference and filtering to results ready on the CPU. Video
+capture/decoding, model loading, drawing and report generation are excluded.
 
-Sample run on CPU only, 10 frames of a 640×864 street scene:
+- **Model input** is the observed tensor width × height after resizing and padding. The three
+  detectors get the same source frames, not necessarily the same tensor dimensions.
+- **Median** is typical latency; **p95** shows the slower tail. Both use all measured frames
+  across the three passes, with linear interpolation. **FPS** is frames divided by total measured
+  seconds, not 1,000 divided by median latency.
+- **Detections/frame** counts predictions that passed each model's threshold. This is a speed
+  comparison, not an accuracy ranking. Measuring accuracy needs labelled frames and a score
+  such as precision/recall against those labels.
 
-| Model | Mean latency (ms) | FPS | Avg detections/frame |
-|---|---|---|---|
-| YOLOv8n | 111.8 | 8.9 | 4.0 |
-| SSD300-VGG16 | 860.9 | 1.2 | 4.0 |
-| Faster R-CNN R50-FPN v2 | 6019.3 | 0.2 | 5.9 |
+### Recording a result
 
-On this CPU sample, YOLOv8n had the lowest latency. Faster R-CNN reported more detections, but that
-does not establish higher accuracy on this clip: there are no ground-truth labels. The COCO scores
-above are published model benchmarks, not scores from this run.
+Use the same saved video, frame count, hardware and power settings. Run twice and inspect both
+reports. If a model's medians differ by more than about 5%, investigate before publishing.
+The output includes frame count and dimensions, device, package versions and a SHA-256 of each
+checkpoint. If a hash or input size is unavailable, resolve it before publishing the comparison.
+No results from this three-pass protocol are published here yet.
 
-**To reproduce the comparison:** use the same saved video and record the hardware, frame size,
-device, and sample count. For a follow-up accuracy comparison, use a labelled clip and report
-precision and recall alongside latency and FPS.
+```bash
+python focusguard.py --benchmark 50 --source recording.mp4 > run-1.txt
+python focusguard.py --benchmark 50 --source recording.mp4 > run-2.txt
+python -m pip freeze > requirements-run.lock
+```
+
+Keep the environment lock file beside any published report, not in place of the project's loose
+`requirements.txt`. Record the clip identifier and command too; check that the files contain no
+private paths or credentials before sharing.
+
+Offline tests exercise the filter, drawing and benchmark bookkeeping with fake models. With the
+requirements and pytest installed, run `python -m pytest -q`. No camera or checkpoints are needed.
 
 **Related:** [Computer Vision Lab](https://github.com/10yukine/computer-vision-lab) covers image segmentation and hand landmark geometry. FocusGuard stays separate because its detector models and benchmarking setup are different.
 

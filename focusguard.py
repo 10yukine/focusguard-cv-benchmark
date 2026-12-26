@@ -5,12 +5,19 @@ Benchmark   : python focusguard.py --benchmark 50  (prints a latency table for a
 """
 
 import argparse
+import hashlib
 import os
+import platform
 import time
+from pathlib import Path
 from typing import List, Tuple
+from urllib.parse import urlsplit
 
 import cv2
+import numpy as np
 import torch
+import torchvision
+import ultralytics
 from torchvision.models import detection as tvd
 from torchvision.transforms import functional as F
 from ultralytics import YOLO
@@ -34,12 +41,15 @@ class Detectors:
     def __init__(self) -> None:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self._models = {}
+        self._weight_paths = {}
 
     def _get(self, mode: str):
         if mode not in self._models:
             print(f"[FocusGuard] Loading {NAMES[mode]} on {self.device.upper()}...")
             if mode == "yolo":
-                self._models[mode] = (YOLO("yolov8n.pt"), None)
+                model = YOLO("yolov8n.pt")
+                self._models[mode] = (model, None)
+                self._weight_paths[mode] = Path(model.ckpt_path)
             else:
                 build, weights = {
                     "ssd": (tvd.ssd300_vgg16, tvd.SSD300_VGG16_Weights.DEFAULT),
@@ -47,7 +57,34 @@ class Detectors:
                 }[mode]
                 model = build(weights=weights).to(self.device).eval()
                 self._models[mode] = (model, weights.meta["categories"])
+                self._weight_paths[mode] = Path(torch.hub.get_dir(), "checkpoints", Path(urlsplit(weights.url).path).name)
         return self._models[mode]
+
+    def weight_path(self, mode: str) -> Path:
+        return self._weight_paths[mode]
+
+    def warmup(self, mode, frames):
+        """Observe the actual post-resize/padding tensor; remove the hook before timing."""
+        model, _ = self._get(mode)
+        network = model.model if mode == "yolo" else model.backbone
+        observed = set()
+        last_input = None
+
+        def note_input(_module, args):
+            nonlocal last_input
+            h, w = args[0].shape[-2:]
+            last_input = f"{w}x{h}"
+
+        hook = network.register_forward_pre_hook(note_input)
+        try:
+            for frame in frames:
+                last_input = None
+                self.detect(mode, frame)
+                # Ignore any internal setup forwards before the actual prediction.
+                observed.add(last_input or "not observed")
+        finally:
+            hook.remove()
+        return ", ".join(sorted(observed))
 
     @torch.inference_mode()
     def detect(self, mode: str, frame_bgr) -> List[Detection]:
@@ -155,6 +192,45 @@ def run_live(source: str, alert_video: str) -> None:
     cv2.destroyAllWindows()
 
 
+def latency_summary(samples_ms):
+    """Median and linearly interpolated p95 in ms; throughput is frames / total seconds."""
+    median, p95 = np.percentile(samples_ms, [50, 95])
+    return median, p95, len(samples_ms) * 1000 / sum(samples_ms)
+
+
+def weight_sha256(path):
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unavailable (file could not be read)"
+    return digest.hexdigest()
+
+
+def hardware_name(device):
+    if device == "cuda":
+        return torch.cuda.get_device_name()
+    if platform.system() == "Windows":
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+        except OSError:
+            pass
+    elif platform.system() == "Linux":
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                label, _, value = line.partition(":")
+                if label.strip().lower() in {"model name", "hardware"} and value.strip():
+                    return value.strip()
+        except OSError:
+            pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
 def run_benchmark(source: str, n_frames: int) -> None:
     """Time every model on the same captured frames and print a Markdown table."""
     cap = open_source(source)
@@ -169,21 +245,48 @@ def run_benchmark(source: str, n_frames: int) -> None:
         raise SystemExit("No frames captured.")
 
     detectors = Detectors()
-    rows = []
-    for mode in MODES:
-        detectors.detect(mode, frames[0])  # warm-up: model load, cuDNN autotune, lazy init
-        n_dets = 0
-        t0 = time.perf_counter()
-        for frame in frames:
-            n_dets += len(detectors.detect(mode, frame))
-        mean_ms = (time.perf_counter() - t0) * 1000.0 / len(frames)
-        rows.append(f"| {NAMES[mode]} | {mean_ms:.1f} | {1000.0 / mean_ms:.1f} | {n_dets / len(frames):.1f} |")
+    by_shape = {}
+    for frame in frames:
+        by_shape.setdefault(frame.shape[:2], frame)
+    # Cover every captured resolution, even if a clip changes shape partway through.
+    warm_frames = [frames[i % len(frames)] for i in range(10)]
+    warmed_shapes = {frame.shape[:2] for frame in warm_frames}
+    warm_frames.extend(frame for shape, frame in by_shape.items() if shape not in warmed_shapes)
+    sizes = {mode: detectors.warmup(mode, warm_frames) for mode in MODES}
 
-    h, w = frames[0].shape[:2]
-    print(f"\n{len(frames)} frames at {w}x{h} on {detectors.device.upper()}\n")
-    print("| Model | Mean latency (ms) | FPS | Avg detections/frame |")
-    print("|---|---|---|---|")
-    print("\n".join(rows))
+    samples = {mode: [] for mode in MODES}
+    detections = dict.fromkeys(MODES, 0)
+    passes = 3
+    using_cuda = detectors.device == "cuda"
+    if using_cuda:
+        torch.cuda.synchronize()  # Don't charge pending warm-up work to the first frame.
+    for i in range(passes):
+        for mode in MODES[i:] + MODES[:i]:
+            for frame in frames:
+                start = time.perf_counter()
+                results = detectors.detect(mode, frame)
+                if using_cuda:
+                    torch.cuda.synchronize()  # Also fence frames with no returned boxes.
+                elapsed = time.perf_counter() - start
+                samples[mode].append(elapsed * 1000)
+                detections[mode] += len(results)
+
+    print("\n| Model | Model input (WxH) | Median (ms) | p95 (ms) | FPS | Avg detections/frame |")
+    print("|---|---|---|---|---|---|")
+    for mode in MODES:
+        median, p95, fps = latency_summary(samples[mode])
+        avg = detections[mode] / len(samples[mode])
+        print(f"| {NAMES[mode]} | {sizes[mode]} | {median:.1f} | {p95:.1f} | {fps:.1f} | {avg:.1f} |")
+    source_sizes = ", ".join(f"{w}x{h}" for h, w in by_shape)
+    print(f"\nInput: {len(frames)} frames ({source_sizes}); {passes} passes, {len(warm_frames)} untimed warm-ups/model.")
+    print(f"Device: {detectors.device.upper()} ({hardware_name(detectors.device)}); {platform.system()} {platform.release()}")
+    print(f"Python {platform.python_version()}, torch {torch.__version__}, torchvision {torchvision.__version__}, "
+          f"ultralytics {ultralytics.__version__}, OpenCV {cv2.__version__}, numpy {np.__version__}")
+    if detectors.device == "cuda":
+        print(f"PyTorch CUDA runtime: {torch.version.cuda}")
+    for mode in MODES:
+        path = detectors.weight_path(mode)
+        print(f"{NAMES[mode]}: {path.name}, SHA-256: {weight_sha256(path)}")
 
 
 if __name__ == "__main__":
